@@ -7,13 +7,13 @@ then simulates trades and computes performance metrics.
 
 Signal rules (simplified decision tree):
   BUY  — MACD line > Signal line  AND  Close > MA180  AND  RSI < 70
-  SELL — MACD line < Signal line  AND  Close < MA45   AND  RSI > 30
+  SELL — MACD line < Signal line  AND  Close < MA180  AND  RSI > 30
   HOLD — everything else
 
 Trade management:
   - Signals checked weekly (last trading day of each week)
   - Stop loss: entry_price - atr_mult × ATR14 (checked daily via row["Low"])
-  - Max holding period: configurable in days (default 100)
+  - Max holding period: configurable in days (default off, 100000)
   - Open position at end of period is closed at last available price
 """
 
@@ -68,7 +68,7 @@ def _compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
 
     # Signal generation
     buy_cond  = (df["MACD"] > df["MACDSig"]) & (df["Close"] > df["MA180"]) & (df["RSI"] < 70)
-    sell_cond = (df["MACD"] < df["MACDSig"]) & (df["Close"] < df["MA45"])  & (df["RSI"] > 30)
+    sell_cond = (df["MACD"] < df["MACDSig"]) & (df["Close"] < df["MA180"]) & (df["RSI"] > 30)
 
     df["TradeSignal"] = "HOLD"
     df.loc[buy_cond,  "TradeSignal"] = "BUY"
@@ -82,7 +82,7 @@ def _compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
 def _simulate(
     df: pd.DataFrame,
     atr_mult:      float = 1.5,
-    max_hold_days: int   = 100,
+    max_hold_days: int   = 100000,
 ) -> tuple[list[dict], pd.Series]:
     """
     Single daily pass through the data.
@@ -247,7 +247,7 @@ def run_backtest(
     ticker:        str,
     start_date:    str,
     end_date:      str,
-    max_hold_days: int   = 100,
+    max_hold_days: int   = 100000,
     atr_mult:      float = 1.5,
 ) -> dict:
     """

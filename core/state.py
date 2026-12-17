@@ -62,6 +62,30 @@ class FinancialState(TypedDict):
     owns_stock:  bool                     # True if user already holds this ticker
     buy_price:   float                    # cost basis per share (0.0 if not owned)
     shares_held: float                    # number of shares held (0.0 if not owned)
+    buy_date:    str                      # purchase date "YYYY-MM-DD" ("" if not owned)
+
+    # --- Account snapshot (seeded by API layer before the pipeline runs) ---
+    cash_balance:    float                # available cash from the account table
+    portfolio_value: float                # cash + market value of all holdings
+    sizing_settings: Dict[str, float]     # risk_pct_per_trade, max_position_pct, etc.
+
+    # --- Screening gate (not-owned branch, deterministic) ---
+    screen_passed: bool                   # False → pipeline short-circuits to REJECT
+    screen_reason: str                    # why the screen failed ("" if passed)
+
+    # --- Position review (owned branch, deterministic) ---
+    pnl_pct:            float             # unrealised P&L % vs cost basis
+    pnl_dollars:        float             # unrealised P&L in dollars
+    holding_days:       int               # calendar days since buy_date
+    trailing_stop:      float             # 1.5×ATR below high-since-purchase
+    stop_breached:      bool              # current price below trailing stop
+
+    # --- Position sizing (deterministic, post-price-rec) ---
+    suggested_shares:     float           # how many shares to buy/sell
+    position_cost:        float           # dollar cost/proceeds of suggested trade
+    pct_of_portfolio:     float           # position size as % of total portfolio
+    cash_remaining_after: float           # cash left if trade executes
+    sizing_note:          str             # plain-English sizing explanation
 
     # --- Price Recommendation (deterministic, post-synthesis) ---
     entry_low:      float          # bottom of entry zone ($)
@@ -73,7 +97,9 @@ class FinancialState(TypedDict):
     price_rec_note: str            # short explanation of how levels were set
 
     # --- Agent 7: Synthesis (hybrid gate + Gemini tree output) ---
-    recommendation: str                   # "BUY" | "SELL" | "HOLD"
+    # Owned branch:     "ADD" | "HOLD" | "TRIM" | "EXIT"
+    # Not-owned branch: "BUY" | "WATCH" | "AVOID" | "REJECT" (screen fail)
+    recommendation: str
     risk_level: str                       # "Low" | "Medium" | "High" | "Extreme"
     reasoning: str                        # Concise LLM explanation
     key_drivers: List[str]                # 3-5 data-point strings

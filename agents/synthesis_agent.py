@@ -9,10 +9,21 @@ from core.state import FinancialState
 _llm = get_llm()
 
 
+# Verdict vocabulary depends on whether the user holds the stock.
+# Not-owned has no SELL/EXIT equivalent — you can't sell what you don't hold.
+_OWNED_VERDICTS     = ["ADD", "HOLD", "TRIM", "EXIT"]
+_NOT_OWNED_VERDICTS = ["BUY", "WATCH", "AVOID"]
+
+# Legacy-output coercion — if the LLM drifts back to old vocabulary,
+# map it into the correct branch instead of failing.
+_COERCE_OWNED     = {"BUY": "ADD",  "SELL": "EXIT"}
+_COERCE_NOT_OWNED = {"SELL": "AVOID", "HOLD": "WATCH", "ADD": "BUY", "EXIT": "AVOID", "TRIM": "AVOID"}
+
+
 # --- Structured output schema ---
 class FinancialReport(BaseModel):
     recommendation: str = Field(
-        description="Final trading recommendation: 'BUY', 'SELL', or 'HOLD'"
+        description="Final verdict — must be one of the allowed verdicts stated in the prompt"
     )
     reasoning: str = Field(
         description="Concise explanation (under 150 words) justifying the recommendation"
@@ -114,26 +125,14 @@ STEP 5 — FINAL SYNTHESIS
 Combine all steps. The chart (Step 3) carries the most weight, modulated
 by trust (Step 1), macro (Step 2), and confirmation (Step 4).
 
-Guidelines (no portfolio position):
-- BUY:  High trust + tailwind/neutral macro + bullish chart + 1+ confirming signal
-- HOLD: Any two of: medium/low trust, headwind macro, mixed chart, contradicting signals
-- SELL: Low/medium trust + bearish chart (medium+ confidence) + 1+ confirming signal
-        OR high trust + bearish chart (HIGH confidence) + 2+ confirming signals
-
-If the user ALREADY OWNS this stock (see Portfolio Context), adjust your framing:
-- BUY  → interpret as "ADD to position" — only if strong conviction
-- HOLD → interpret as "HOLD existing position" — consider whether to protect gains or average down
-- SELL → interpret as "EXIT or REDUCE position"
-- Factor in unrealised P&L: if the user is up significantly, a HOLD lean becomes more conservative;
-  if down significantly, require stronger conviction before recommending ADD.
-- Your reasoning MUST reference the user's cost basis and current P&L if known.
+{verdict_guidelines}
 
 ═══════════════════════════════════════════════════════
 OUTPUT FORMAT
 ═══════════════════════════════════════════════════════
 Output a single valid JSON object — no Markdown, no extra text:
 {{
-    "recommendation": "BUY | SELL | HOLD",
+    "recommendation": "{allowed_verdicts}",
     "risk_level": "Low | Medium | High | Extreme",
     "reasoning": "Under 150 words covering all 5 steps",
     "key_drivers": ["3-5 specific data points"],
@@ -142,9 +141,18 @@ Output a single valid JSON object — no Markdown, no extra text:
 """
 
 
-def _build_gate_report(gate_result) -> dict:
+def _build_gate_report(gate_result, owns_stock: bool) -> dict:
     """Builds a state update when a hard gate fires — no LLM needed."""
     rec = gate_result.forced_rec
+    # Map the forced verdict into the correct branch vocabulary
+    if not owns_stock:
+        rec = _COERCE_NOT_OWNED.get(rec, rec)
+        if rec not in _NOT_OWNED_VERDICTS:
+            rec = "WATCH"
+    else:
+        rec = _COERCE_OWNED.get(rec, rec)
+        if rec not in _OWNED_VERDICTS:
+            rec = "HOLD"
     reason = gate_result.reason
 
     final_report = (
@@ -184,31 +192,62 @@ def synthesis_node(state: FinancialState) -> dict:
     gate_result = evaluate_gates(state)
     if gate_result and gate_result.triggered:
         print(f"--- [Synthesis] Gate override → {gate_result.forced_rec} ---")
-        return _build_gate_report(gate_result)
+        owns = state.get("owns_stock", False) and state.get("buy_price", 0.0) > 0
+        return _build_gate_report(gate_result, owns)
 
     # ── Layer 2: Gemini decision tree ────────────────────────────────────────
     print("--- [Synthesis] All gates passed — invoking Gemini decision tree... ---")
 
-    # Build portfolio context string for the prompt
+    # Branch-specific verdict vocabulary and portfolio context
     owns_stock  = state.get("owns_stock",  False)
     buy_price   = state.get("buy_price",   0.0)
     shares_held = state.get("shares_held", 0.0)
 
     if owns_stock and buy_price > 0:
         current_price = state.get("technical_indicators", {}).get("current_price", 0.0)
-        pnl_pct = ((current_price - buy_price) / buy_price * 100) if buy_price else 0.0
-        pnl_sign = "+" if pnl_pct >= 0 else ""
+        pnl_pct       = state.get("pnl_pct",       0.0)
+        pnl_dollars   = state.get("pnl_dollars",   0.0)
+        holding_days  = state.get("holding_days",  0)
+        trailing_stop = state.get("trailing_stop", 0.0)
+        stop_breached = state.get("stop_breached", False)
+
         portfolio_context = (
             f"User HOLDS this stock.\n"
             f"  Shares held:    {shares_held}\n"
             f"  Cost basis:     ${buy_price:.2f} per share\n"
             f"  Current price:  ${current_price:.2f} per share\n"
-            f"  Unrealised P&L: {pnl_sign}{pnl_pct:.1f}%\n"
-            f"Interpret BUY as 'Add to position', SELL as 'Exit/Reduce', HOLD as 'Hold existing'."
+            f"  Unrealised P&L: {pnl_pct:+.1f}% (${pnl_dollars:+,.2f})\n"
+            f"  Holding period: {holding_days} days\n"
+            f"  Trailing stop:  ${trailing_stop:.2f} "
+            f"({'ALREADY BREACHED — price is below the trailing stop' if stop_breached else 'intact'})"
         )
-        print(f"--- [Synthesis] Portfolio context: owns {shares_held} shares @ ${buy_price:.2f} ({pnl_sign}{pnl_pct:.1f}%) ---")
+        verdict_guidelines = (
+            "The user OWNS this stock. Your verdict MUST be one of: ADD, HOLD, TRIM, EXIT.\n"
+            "- ADD:  strong conviction only — high trust + bullish chart + confirming signals.\n"
+            "  If the user is down significantly, require even stronger conviction (no blind averaging down).\n"
+            "- HOLD: keep the existing position — thesis intact but no reason to add.\n"
+            "- TRIM: take partial profits or reduce risk — e.g. large unrealised gain with a weakening\n"
+            "  chart, or the position has grown oversized.\n"
+            "- EXIT: close the position — bearish chart (medium+ confidence) with confirming signals,\n"
+            "  broken thesis, or the trailing stop is already breached with no strong counter-evidence.\n"
+            "- A breached trailing stop is a serious warning: default toward TRIM/EXIT unless other\n"
+            "  evidence strongly argues to hold.\n"
+            "- Your reasoning MUST reference the cost basis and current P&L."
+        )
+        allowed_verdicts = " | ".join(_OWNED_VERDICTS)
+        print(f"--- [Synthesis] Owned branch: {shares_held} shares @ ${buy_price:.2f} ({pnl_pct:+.1f}%) ---")
     else:
-        portfolio_context = "User does NOT currently hold this stock. Standard entry recommendation applies."
+        portfolio_context = "User does NOT currently hold this stock."
+        verdict_guidelines = (
+            "The user does NOT own this stock, so selling is impossible.\n"
+            "Your verdict MUST be one of: BUY, WATCH, AVOID.\n"
+            "- BUY:   high trust + tailwind/neutral macro + bullish chart + 1+ confirming signal.\n"
+            "- WATCH: fundamentals acceptable but no entry signal yet — mixed chart, contradicting\n"
+            "  signals, or a macro headwind worth waiting out. This replaces 'HOLD'.\n"
+            "- AVOID: analysed and rejected — low trust, bearish chart, or deteriorating fundamentals.\n"
+            "  This replaces 'SELL'. NEVER output SELL."
+        )
+        allowed_verdicts = " | ".join(_NOT_OWNED_VERDICTS)
 
     parser = PydanticOutputParser(pydantic_object=FinancialReport)
     prompt = ChatPromptTemplate.from_template(_PROMPT_TEMPLATE)
@@ -241,6 +280,8 @@ def synthesis_node(state: FinancialState) -> dict:
         chart_analysis=state.get("chart_analysis", "No chart analysis available."),
         earnings_history=state.get("earnings_history", []),
         portfolio_context=portfolio_context,
+        verdict_guidelines=verdict_guidelines,
+        allowed_verdicts=allowed_verdicts,
         format_instructions=parser.get_format_instructions(),
     )
 
@@ -248,6 +289,18 @@ def synthesis_node(state: FinancialState) -> dict:
         response   = _llm.invoke(messages)
         report     = parser.parse(response.content)
         report_dict = report.dict()
+
+        # Enforce the branch vocabulary — coerce any drifted verdicts.
+        verdict = report_dict["recommendation"].upper().strip()
+        if owns_stock and buy_price > 0:
+            verdict = _COERCE_OWNED.get(verdict, verdict)
+            if verdict not in _OWNED_VERDICTS:
+                verdict = "HOLD"
+        else:
+            verdict = _COERCE_NOT_OWNED.get(verdict, verdict)
+            if verdict not in _NOT_OWNED_VERDICTS:
+                verdict = "WATCH"
+        report_dict["recommendation"] = verdict
 
         tree_path_str = "\n".join(f"- {step}" for step in report_dict.get("tree_path", []))
 

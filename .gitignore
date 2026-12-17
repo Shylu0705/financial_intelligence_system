@@ -1,0 +1,13 @@
+# Secrets
+.env
+
+# Local databases
+*.db
+
+# Python caches
+__pycache__/
+*.pyc
+
+# Virtual environments
+venv/
+.venv/

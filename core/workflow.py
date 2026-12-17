@@ -13,13 +13,52 @@ from agents.chart_vision_agent import chart_vision_agent_node
 from agents.earnings_agent import earnings_agent_node
 from agents.synthesis_agent import synthesis_node
 from agents.price_recommendation_agent import price_recommendation_node
+from agents.screening_agent import screening_node
+from agents.position_review_agent import position_review_node
+from agents.position_sizing_agent import position_sizing_node
+
+
+# ── Routers (conditional edges — plain functions, not nodes) ─────────────────
+
+def _ownership_router(state: FinancialState) -> str:
+    """After the numeric core: owned stocks get a position review,
+    everything else must pass the deterministic screening gate first."""
+    if state.get("owns_stock") and state.get("buy_price", 0.0) > 0:
+        return "position_review"
+    return "screening_gate"
+
+
+def _screening_router(state: FinancialState) -> str:
+    """Failed screen → REJECT verdict already in state → skip all LLM work."""
+    return "sentiment_agent" if state.get("screen_passed", False) else END
+
+
+def _verdict_router(state: FinancialState) -> str:
+    """Only actionable verdicts (or HOLD, for its trailing stop) need
+    price levels and sizing. WATCH / AVOID end the pipeline."""
+    if state.get("recommendation") in ("BUY", "ADD", "TRIM", "EXIT", "HOLD"):
+        return "price_rec_agent"
+    return END
 
 
 def build_workflow():
     """
-    Assembles the four-agent LangGraph pipeline and returns a compiled graph.
-    The pipeline is strictly linear:
-        data_agent → analysis_agent → risk_agent → synthesis_agent → END
+    Assembles the conditional LangGraph pipeline:
+
+        data → analysis → risk → sector → macro
+                                            │
+                              ┌── ownership_router ──┐
+                              │                      │
+                       position_review        screening_gate ──(fail)──▶ END
+                              │                      │(pass)
+                              └────────┬─────────────┘
+                                       ▼
+                sentiment → chart_vision → earnings → synthesis
+                                                         │
+                                        ┌── verdict_router ──┐
+                                        │(actionable/HOLD)   │(WATCH/AVOID)
+                                        ▼                    ▼
+                              price_rec → position_sizing → END
     """
     workflow = StateGraph(FinancialState)
 
@@ -28,38 +67,67 @@ def build_workflow():
     workflow.add_node("risk_agent", risk_node)
     workflow.add_node("sector_agent", sector_agent_node)
     workflow.add_node("macro_agent", macro_agent_node)
+    workflow.add_node("position_review", position_review_node)
+    workflow.add_node("screening_gate", screening_node)
     workflow.add_node("sentiment_agent", sentiment_agent_node)
     workflow.add_node("chart_vision_agent", chart_vision_agent_node)
     workflow.add_node("earnings_agent", earnings_agent_node)
     workflow.add_node("synthesis_agent", synthesis_node)
     workflow.add_node("price_rec_agent", price_recommendation_node)
+    workflow.add_node("position_sizing_agent", position_sizing_node)
 
+    # Numeric core — always runs
     workflow.set_entry_point("data_agent")
     workflow.add_edge("data_agent", "analysis_agent")
     workflow.add_edge("analysis_agent", "risk_agent")
     workflow.add_edge("risk_agent", "sector_agent")
     workflow.add_edge("sector_agent", "macro_agent")
-    workflow.add_edge("macro_agent", "sentiment_agent")
+
+    # Branch on ownership
+    workflow.add_conditional_edges(
+        "macro_agent",
+        _ownership_router,
+        {"position_review": "position_review", "screening_gate": "screening_gate"},
+    )
+    workflow.add_edge("position_review", "sentiment_agent")
+    workflow.add_conditional_edges(
+        "screening_gate",
+        _screening_router,
+        {"sentiment_agent": "sentiment_agent", END: END},
+    )
+
+    # LLM stretch
     workflow.add_edge("sentiment_agent", "chart_vision_agent")
     workflow.add_edge("chart_vision_agent", "earnings_agent")
     workflow.add_edge("earnings_agent", "synthesis_agent")
-    workflow.add_edge("synthesis_agent", "price_rec_agent")
-    workflow.add_edge("price_rec_agent", END)
+
+    # Branch on verdict
+    workflow.add_conditional_edges(
+        "synthesis_agent",
+        _verdict_router,
+        {"price_rec_agent": "price_rec_agent", END: END},
+    )
+    workflow.add_edge("price_rec_agent", "position_sizing_agent")
+    workflow.add_edge("position_sizing_agent", END)
 
     return workflow.compile()
 
 
 def run_financial_analysis(
     ticker: str,
-    owns_stock:  bool  = False,
-    buy_price:   float = 0.0,
-    shares_held: float = 0.0,
+    owns_stock:      bool  = False,
+    buy_price:       float = 0.0,
+    shares_held:     float = 0.0,
+    buy_date:        str   = "",
+    cash_balance:    float = 0.0,
+    portfolio_value: float = 0.0,
+    sizing_settings: dict | None = None,
 ) -> dict:
     """
     Runs the full multi-agent pipeline for a given ticker.
-    Portfolio context (owns_stock / buy_price / shares_held) is optional —
-    when provided it is seeded into the initial state so the synthesis agent
-    can frame its recommendation relative to the user's cost basis.
+
+    Portfolio + account context is resolved by the API layer (DB lookups)
+    and seeded into the initial state, so agents only ever see plain values.
     Returns a plain dict safe for JSON serialisation.
     """
     print(f"\n🚀 Starting Analysis for: {ticker}")
@@ -67,10 +135,14 @@ def run_financial_analysis(
 
     app = build_workflow()
     final_state = app.invoke({
-        "ticker":      ticker,
-        "owns_stock":  owns_stock,
-        "buy_price":   buy_price,
-        "shares_held": shares_held,
+        "ticker":          ticker,
+        "owns_stock":      owns_stock,
+        "buy_price":       buy_price,
+        "shares_held":     shares_held,
+        "buy_date":        buy_date,
+        "cash_balance":    cash_balance,
+        "portfolio_value": portfolio_value,
+        "sizing_settings": sizing_settings or {},
     })
 
     output = {
@@ -119,6 +191,15 @@ def run_financial_analysis(
         "next_earnings_date":   final_state.get("next_earnings_date"),
         "days_to_earnings":     final_state.get("days_to_earnings"),
         "earnings_warning":     final_state.get("earnings_warning"),
+        # Screening (not-owned branch)
+        "screen_passed":        final_state.get("screen_passed", True),
+        "screen_reason":        final_state.get("screen_reason", ""),
+        # Position review (owned branch)
+        "pnl_pct":              final_state.get("pnl_pct",       0.0),
+        "pnl_dollars":          final_state.get("pnl_dollars",   0.0),
+        "holding_days":         final_state.get("holding_days",  0),
+        "trailing_stop":        final_state.get("trailing_stop", 0.0),
+        "stop_breached":        final_state.get("stop_breached", False),
         # Price Recommendation
         "entry_low":      final_state.get("entry_low",      0.0),
         "entry_high":     final_state.get("entry_high",     0.0),
@@ -127,10 +208,18 @@ def run_financial_analysis(
         "target_2":       final_state.get("target_2",       0.0),
         "risk_reward":    final_state.get("risk_reward",    0.0),
         "price_rec_note": final_state.get("price_rec_note", ""),
+        # Position sizing
+        "suggested_shares":     final_state.get("suggested_shares",     0.0),
+        "position_cost":        final_state.get("position_cost",        0.0),
+        "pct_of_portfolio":     final_state.get("pct_of_portfolio",     0.0),
+        "cash_remaining_after": final_state.get("cash_remaining_after", 0.0),
+        "sizing_note":          final_state.get("sizing_note",          ""),
         # Portfolio context (echoed back so UI can display it)
-        "owns_stock":  final_state.get("owns_stock", False),
-        "buy_price":   final_state.get("buy_price",  0.0),
-        "shares_held": final_state.get("shares_held", 0.0),
+        "owns_stock":   final_state.get("owns_stock", False),
+        "buy_price":    final_state.get("buy_price",  0.0),
+        "shares_held":  final_state.get("shares_held", 0.0),
+        "buy_date":     final_state.get("buy_date", ""),
+        "cash_balance": final_state.get("cash_balance", 0.0),
         # Agent 9: Synthesis
         "recommendation":       final_state.get("recommendation"),
         "risk_level":           final_state.get("risk_level"),

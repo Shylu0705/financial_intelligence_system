@@ -9,9 +9,6 @@ import requests
 import streamlit as st
 import yfinance as yf
 
-from db.crud import add_stock, delete_stock, get_all_holdings
-from db.database import SessionLocal
-
 # Base URL of the running FastAPI server — override via environment variable
 # so this works in local dev (localhost) and deployed environments equally.
 API_BASE_URL = os.getenv("API_BASE_URL", "http://127.0.0.1:8000")
@@ -49,8 +46,24 @@ def call_analyze_api(ticker: str, owns_stock: bool = False, buy_price: float = 0
     return response.json()
 
 
+def api_get(path: str) -> dict:
+    resp = requests.get(f"{API_BASE_URL}{path}", timeout=30)
+    if resp.status_code != 200:
+        raise RuntimeError(resp.json().get("detail", f"GET {path} failed."))
+    return resp.json()
+
+
+def api_send(method: str, path: str, body: dict | None = None) -> dict:
+    resp = requests.request(method, f"{API_BASE_URL}{path}", json=body, timeout=60)
+    if resp.status_code != 200:
+        raise RuntimeError(resp.json().get("detail", f"{method} {path} failed."))
+    return resp.json()
+
+
 # ── Tabs ────────────────────────────────────────────────────────────────────
-tab1, tab2, tab3, tab4 = st.tabs(["Stock Analysis", "Compare Stocks", "Portfolio", "Backtest"])
+tab1, tab2, tab3, tab4, tab5 = st.tabs(
+    ["Stock Analysis", "Compare Stocks", "Portfolio", "Backtest", "Settings"]
+)
 
 # ── Tab 1: Single ticker analysis ───────────────────────────────────────────
 with tab1:
@@ -70,20 +83,35 @@ with tab1:
         with st.spinner(f"Agents are analysing {ticker}..."):
             try:
                 result = call_analyze_api(ticker, owns_stock, buy_price, shares_held)
+
+                # Screening rejection — short-circuit display
+                if result.get("recommendation") == "REJECT":
+                    st.error(
+                        f"⛔ **REJECTED by pre-analysis screening** — no LLM analysis run.\n\n"
+                        f"{result.get('screen_reason', '')}"
+                    )
+
                 if result.get("owns_stock"):
                     curr   = result["technical_indicators"]["current_price"]
                     bp     = result.get("buy_price", 0)
                     sh     = result.get("shares_held", 0)
                     source = result.get("portfolio_source", "manual")
-                    pnl_pct = (curr - bp) / bp * 100 if bp else 0
-                    pnl_val = (curr - bp) * sh if bp else 0
+                    pnl_pct = result.get("pnl_pct", 0)
+                    pnl_val = result.get("pnl_dollars", 0)
                     color   = "green" if pnl_pct >= 0 else "red"
                     label   = "Portfolio position (from Portfolio tab)" if source == "db" else "Portfolio position (manual)"
+                    held    = result.get("holding_days", 0)
                     st.info(
                         f"**{label}:** {sh} shares @ ${bp:.2f}  ·  "
                         f"Current: ${curr:.2f}  ·  "
-                        f"P&L: :{color}[{pnl_pct:+.1f}% (${pnl_val:+,.0f})]"
+                        f"P&L: :{color}[{pnl_pct:+.1f}% (${pnl_val:+,.0f})]  ·  "
+                        f"Held {held} days"
                     )
+                    if result.get("stop_breached"):
+                        st.warning(
+                            f"⚠️ Price is BELOW the trailing stop "
+                            f"(${result.get('trailing_stop', 0):.2f}) — position under pressure."
+                        )
 
                 col1, col2, col3, col4, col5, col6 = st.columns(6)
                 col1.metric("Price",            f"${result['technical_indicators']['current_price']:.2f}")
@@ -184,6 +212,19 @@ with tab1:
                 if note:
                     st.caption(note)
 
+                # Position sizing
+                sizing_note = result.get("sizing_note", "")
+                if result.get("suggested_shares", 0) > 0:
+                    st.subheader("Position Sizing")
+                    sz1, sz2, sz3, sz4 = st.columns(4)
+                    sz1.metric("Suggested Shares", f"{result['suggested_shares']:g}")
+                    sz2.metric("Trade Value",      f"${result.get('position_cost', 0):,.2f}")
+                    sz3.metric("% of Portfolio",   f"{result.get('pct_of_portfolio', 0):.1f}%")
+                    sz4.metric("Cash After",       f"${result.get('cash_remaining_after', 0):,.2f}")
+                    st.caption(sizing_note)
+                elif sizing_note:
+                    st.caption(f"Sizing: {sizing_note}")
+
                 st.subheader("AI Reasoning")
                 st.write(result["final_report"])
             except Exception as e:
@@ -229,57 +270,115 @@ with tab2:
 with tab3:
     st.header("Portfolio Manager")
 
-    with st.expander("➕ Add Shares", expanded=True):
+    # ── Cash account panel ───────────────────────────────────────────────────
+    try:
+        acct = api_get("/account")
+        ac1, ac2 = st.columns(2)
+        ac1.metric("💵 Cash Balance",     f"${acct['cash_balance']:,.2f}")
+        ac2.metric("📊 Portfolio Value",  f"${acct['portfolio_value']:,.2f}")
+    except Exception as e:
+        st.error(f"Could not load account: {e}")
+        acct = {"cash_balance": 0.0}
+
+    with st.expander("💰 Deposit / Withdraw Cash", expanded=False):
+        cash_amount = st.number_input("Amount ($)", min_value=0.01, step=100.0, key="cash_amt")
+        cw1, cw2 = st.columns(2)
+        if cw1.button("Deposit"):
+            try:
+                r = api_send("POST", "/account/deposit", {"amount": cash_amount})
+                st.success(r["message"])
+                st.rerun()
+            except Exception as e:
+                st.error(str(e))
+        if cw2.button("Withdraw"):
+            try:
+                r = api_send("POST", "/account/withdraw", {"amount": cash_amount})
+                st.success(r["message"])
+                st.rerun()
+            except Exception as e:
+                st.error(str(e))
+
+    # ── Add holding ──────────────────────────────────────────────────────────
+    with st.expander("➕ Add Shares (deducts from cash)", expanded=True):
         col1, col2 = st.columns(2)
         with col1:
             new_ticker = st.text_input("Ticker Symbol").upper().strip()
         with col2:
             new_shares = st.number_input("Number of Shares", min_value=0.0, step=0.1)
 
+        col3, col4 = st.columns(2)
+        with col3:
+            use_manual_price = st.checkbox("I know my buy price")
+            manual_price = (
+                st.number_input("Buy price ($ per share)", min_value=0.01, format="%.2f")
+                if use_manual_price else None
+            )
+        with col4:
+            use_buy_date = st.checkbox("I bought it on a specific date")
+            manual_date = (
+                str(st.date_input("Buy date", max_value=pd.Timestamp.today()))
+                if use_buy_date else None
+            )
+        st.caption(
+            "Leave both unchecked to buy at today's price. Date only → uses the "
+            "closing price on that date."
+        )
+
         if st.button("Add to Portfolio"):
             if not new_ticker or new_shares <= 0:
                 st.error("Both ticker and number of shares are required.")
             else:
-                db = SessionLocal()
                 try:
-                    add_stock(db, new_ticker, new_shares)
-                    st.success(f"Added {new_ticker} to portfolio!")
+                    body = {"ticker": new_ticker, "shares": new_shares}
+                    if manual_price:
+                        body["buy_price"] = manual_price
+                    if manual_date:
+                        body["buy_date"] = manual_date
+                    r = api_send("POST", "/portfolio", body)
+                    st.success(f"{r['message']} @ ${r['buy_price']:.2f} — cash: ${r['cash_balance']:,.2f}")
                     st.rerun()
                 except Exception as e:
                     st.error(f"Error adding stock: {e}")
-                finally:
-                    db.close()
 
+    # ── Holdings table ───────────────────────────────────────────────────────
     st.subheader("Your Holdings")
-    db = SessionLocal()
-    holdings = get_all_holdings(db)
-    db.close()
+    try:
+        holdings = api_get("/portfolio")
+    except Exception as e:
+        holdings = []
+        st.error(f"Could not load holdings: {e}")
 
     if not holdings:
         st.info("Your portfolio is currently empty.")
     else:
-        header_cols = st.columns([1, 1, 1, 1, 1, 1])
-        for col, label in zip(header_cols, ["Ticker", "Shares", "Date Added", "Buy Price", "Current Price", "Delete"]):
+        header_cols = st.columns([1, 1, 1, 1, 1, 1, 1])
+        for col, label in zip(header_cols, ["Ticker", "Shares", "Buy Date", "Buy Price", "Current", "P&L", "Sell"]):
             col.markdown(f"**{label}**")
 
         for h in holdings:
             try:
-                curr_price = yf.Ticker(h.ticker).history(period="1d")["Close"].iloc[-1]
+                curr_price = float(yf.Ticker(h["ticker"]).history(period="1d")["Close"].iloc[-1])
             except Exception:
                 curr_price = 0.0
 
-            cols = st.columns([1, 1, 1, 1, 1, 1])
-            cols[0].write(h.ticker)
-            cols[1].write(h.shares)
-            cols[2].write(h.date_added.strftime("%Y-%m-%d"))
-            cols[3].write(f"${h.buy_price:.2f}")
-            cols[4].write(f"${curr_price:.2f}")
+            pnl_pct = ((curr_price - h["buy_price"]) / h["buy_price"] * 100) if h["buy_price"] and curr_price else 0.0
+            pnl_col = "green" if pnl_pct >= 0 else "red"
 
-            if cols[5].button("🗑️", key=f"del_{h.ticker}"):
-                db = SessionLocal()
-                delete_stock(db, h.ticker)
-                db.close()
-                st.rerun()
+            cols = st.columns([1, 1, 1, 1, 1, 1, 1])
+            cols[0].write(h["ticker"])
+            cols[1].write(h["shares"])
+            cols[2].write(h.get("buy_date") or h["date_added"])
+            cols[3].write(f"${h['buy_price']:.2f}")
+            cols[4].write(f"${curr_price:.2f}")
+            cols[5].markdown(f":{pnl_col}[{pnl_pct:+.1f}%]")
+
+            if cols[6].button("💸", key=f"del_{h['ticker']}", help="Sell at market — proceeds go to cash"):
+                try:
+                    r = api_send("DELETE", f"/portfolio/{h['ticker']}")
+                    st.success(r["message"])
+                    st.rerun()
+                except Exception as e:
+                    st.error(str(e))
 
 # ── Tab 4: Backtest ──────────────────────────────────────────────────────────
 with tab4:
@@ -296,7 +395,7 @@ with tab4:
 
     with st.expander("Advanced settings", expanded=False):
         adv1, adv2 = st.columns(2)
-        max_hold  = adv1.number_input("Max holding period (days)", min_value=10, max_value=365, value=100, step=10)
+        max_hold  = adv1.number_input("Max holding period (days, 100000 = no cap)", min_value=10, max_value=100000, value=100000, step=10)
         atr_mult  = adv2.number_input("Stop loss ATR multiplier",  min_value=0.5, max_value=5.0, value=1.5, step=0.5)
 
     if st.button("Run Backtest"):
@@ -372,3 +471,58 @@ with tab4:
 
             except Exception as e:
                 st.error(f"Backtest error: {e}")
+
+# ── Tab 5: Settings ──────────────────────────────────────────────────────────
+with tab5:
+    st.header("Position Sizing Settings")
+    st.caption(
+        "These parameters control how the sizing agent converts a BUY/ADD verdict "
+        "into a share count. The tightest constraint always wins."
+    )
+
+    try:
+        current = api_get("/settings")
+    except Exception as e:
+        current = {}
+        st.error(f"Could not load settings: {e}")
+
+    if current:
+        s1, s2 = st.columns(2)
+        with s1:
+            risk_pct = st.number_input(
+                "Risk per trade (% of portfolio)",
+                min_value=0.1, max_value=10.0, step=0.1,
+                value=float(current.get("risk_pct_per_trade", 1.5)),
+                help="Max % of total portfolio value lost if the stop is hit. The classic rule is 1-2%.",
+            )
+            max_pos = st.number_input(
+                "Max position size (% of portfolio)",
+                min_value=1.0, max_value=100.0, step=1.0,
+                value=float(current.get("max_position_pct", 20.0)),
+                help="No single stock may exceed this share of total portfolio value.",
+            )
+        with s2:
+            cash_floor = st.number_input(
+                "Cash floor (% of portfolio)",
+                min_value=0.0, max_value=90.0, step=1.0,
+                value=float(current.get("cash_floor_pct", 20.0)),
+                help="Sizing never spends below this reserve — keeps powder dry for other trades.",
+            )
+            cash_cap = st.number_input(
+                "Max cash per trade (%)",
+                min_value=1.0, max_value=100.0, step=1.0,
+                value=float(current.get("max_cash_per_trade_pct", 50.0)),
+                help="A single trade may use at most this % of available cash.",
+            )
+
+        if st.button("Save Settings"):
+            try:
+                api_send("PUT", "/settings", {
+                    "risk_pct_per_trade":     risk_pct,
+                    "max_position_pct":       max_pos,
+                    "cash_floor_pct":         cash_floor,
+                    "max_cash_per_trade_pct": cash_cap,
+                })
+                st.success("Settings saved — they apply to the next analysis run.")
+            except Exception as e:
+                st.error(str(e))
